@@ -222,10 +222,14 @@ local function refresh(entry, character: Instance)
 	local low = Vector3.one * math.huge
 	local high = -low
 	local found = false
+	local reach = math.max(10, root.Size.Magnitude * 4) -- ignore stray parts far from the body
 	for _, part in character:GetChildren() do
 		if part:IsA("BasePart") and part.Transparency < 1 then
 			local relative = root.CFrame:ToObjectSpace(part.CFrame)
 			local half = part.Size / 2
+			if relative.Position.Magnitude + half.Magnitude > reach then
+				continue
+			end
 			local right, up, look = relative.RightVector, relative.UpVector, relative.LookVector
 			local extent = Vector3.new(
 				math.abs(right.X) * half.X + math.abs(up.X) * half.Y + math.abs(look.X) * half.Z,
