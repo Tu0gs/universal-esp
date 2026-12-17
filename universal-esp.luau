@@ -2,7 +2,8 @@
 	Universal ESP
 	Works with R6, R15 and most custom rigs. Running it again replaces the old copy.
 
-	= or End         master on/off
+	= or End         start / stop (= can be changed in the panel)
+	Insert           show / hide the panel
 	Delete           unload
 	Hold RightCtrl and press:
 	  B box        V box style    F fill        N name       M name source
@@ -65,6 +66,7 @@ if env.UniversalESP then
 end
 
 local BIND_NAME = "UniversalESP_Render"
+local TITLE = "breakthelaw"
 local REFRESH_INTERVAL = 1
 local WALL_INTERVAL = 0.15
 local BLACK = Color3.new(0, 0, 0)
@@ -89,6 +91,8 @@ local npcConnections: { RBXScriptConnection } = {}
 local highlightParent: Instance = (gethui and gethui()) or game:GetService("CoreGui")
 local frameId = 0
 local loaded = true
+local nextStats = 0
+local updateStats: (shown: number, nearest: number) -> () -- filled in by the panel
 
 ---------------------------------------------------------------- drawing pool
 
@@ -519,13 +523,22 @@ local function render()
 	local origin = if myRoot and myRoot:IsA("BasePart") then myRoot.Position else camera.CFrame.Position
 	local radarCenter = if Config.Enabled and Config.Radar then drawRadarBase(camera) else nil
 
+	local shown, nearest = 0, math.huge
 	for _, entry in entries do
-		if not (Config.Enabled and drawEntry(entry, camera, now, origin, radarCenter)) then
+		if Config.Enabled and drawEntry(entry, camera, now, origin, radarCenter) then
+			shown += 1
+			nearest = math.min(nearest, (entry.root.Position - origin).Magnitude)
+		else
 			setChams(entry, nil)
 		end
 		flush(entry.pool)
 	end
 	flush(radarPool)
+
+	if now >= nextStats then
+		nextStats = now + 0.25
+		updateStats(shown, nearest)
+	end
 end
 
 ---------------------------------------------------------------- NPC tracking
@@ -578,9 +591,12 @@ end
 
 ---------------------------------------------------------------- controls
 
+local settings: any = Config
+local gui: ScreenGui = Instance.new("ScreenGui")
+
 local function notify(message: string)
 	pcall(function()
-		StarterGui:SetCore("SendNotification", { Title = "Universal ESP", Text = message, Duration = 2 })
+		StarterGui:SetCore("SendNotification", { Title = TITLE, Text = message, Duration = 2 })
 	end)
 end
 
@@ -600,6 +616,7 @@ local function unload()
 		removeEntry(key)
 	end
 	destroyPool(radarPool)
+	gui:Destroy()
 	env.UniversalESP = nil
 end
 
@@ -616,48 +633,420 @@ local TOGGLES: { [Enum.KeyCode]: string } = {
 	[Enum.KeyCode.R] = "Radar",
 	[Enum.KeyCode.T] = "TeamCheck",
 	[Enum.KeyCode.U] = "LimitDistance",
+	[Enum.KeyCode.P] = "NPCs",
 }
 
-local CYCLES: { [Enum.KeyCode]: { key: string, values: { string } } } = {
-	[Enum.KeyCode.V] = { key = "BoxStyle", values = { "Full", "Corner" } },
-	[Enum.KeyCode.M] = { key = "NameSource", values = { "Display", "Username" } },
-	[Enum.KeyCode.O] = { key = "SnapOrigin", values = { "Bottom", "Center", "Top" } },
-	[Enum.KeyCode.Y] = { key = "WallMode", values = { "Off", "Color", "Hide" } },
+local CHOICES: { [string]: { string } } = {
+	BoxStyle = { "Full", "Corner" },
+	NameSource = { "Display", "Username" },
+	SnapOrigin = { "Bottom", "Center", "Top" },
+	WallMode = { "Off", "Color", "Hide" },
 }
 
-local settings: any = Config
+local CYCLES: { [Enum.KeyCode]: string } = {
+	[Enum.KeyCode.V] = "BoxStyle",
+	[Enum.KeyCode.M] = "NameSource",
+	[Enum.KeyCode.O] = "SnapOrigin",
+	[Enum.KeyCode.Y] = "WallMode",
+}
 
+-- Config is the only source of truth. Buttons and hotkeys both change it through
+-- toggle/cycle, then every control redraws itself from it.
+local syncers: { () -> () } = {}
+
+local function sync()
+	for _, update in syncers do
+		update()
+	end
+end
+
+local function toggle(name: string)
+	if name == "NPCs" then
+		setNPCs(not Config.NPCs)
+	else
+		settings[name] = not settings[name]
+	end
+	sync()
+end
+
+local function cycle(name: string)
+	local values = CHOICES[name]
+	local index = table.find(values, settings[name]) or 0
+	settings[name] = values[index % #values + 1]
+	sync()
+end
+
+---------------------------------------------------------------- panel
+
+local C = {
+	bg = Color3.fromRGB(23, 23, 25),
+	raised = Color3.fromRGB(38, 38, 41),
+	active = Color3.fromRGB(64, 64, 70),
+	track = Color3.fromRGB(52, 52, 56),
+	line = Color3.fromRGB(42, 42, 45),
+	text = Color3.fromRGB(242, 242, 243),
+	dim = Color3.fromRGB(154, 154, 160),
+	faint = Color3.fromRGB(128, 128, 134),
+	fill = Color3.fromRGB(206, 206, 210),
+	ready = Color3.fromRGB(246, 200, 82),
+	red = Color3.fromRGB(242, 104, 92),
+}
+local FONT, MEDIUM, BOLD = Enum.Font.BuilderSans, Enum.Font.BuilderSansMedium, Enum.Font.BuilderSansBold
+local WIDTH, EDGE, HEADER = 304, 16, 42
+
+local function corner(instance: Instance, radius: number)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius)
+	c.Parent = instance
+end
+
+local function frame(parent: Instance, position: UDim2, size: UDim2, color: Color3?, radius: number?): Frame
+	local f = Instance.new("Frame")
+	f.Position = position
+	f.Size = size
+	f.BorderSizePixel = 0
+	f.BackgroundTransparency = if color then 0 else 1
+	if color then
+		f.BackgroundColor3 = color
+	end
+	f.Parent = parent
+	if radius then
+		corner(f, radius)
+	end
+	return f
+end
+
+local function label(parent: Instance, text: string, textSize: number, color: Color3, font: Enum.Font, position: UDim2, size: UDim2, right: boolean?): TextLabel
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextSize = textSize
+	l.TextColor3 = color
+	l.Font = font
+	l.TextXAlignment = if right then Enum.TextXAlignment.Right else Enum.TextXAlignment.Left
+	l.Position = position
+	l.Size = size
+	l.Parent = parent
+	return l
+end
+
+local function button(parent: Instance, text: string, position: UDim2, size: UDim2, onClick: () -> ()): TextButton
+	local b = Instance.new("TextButton")
+	b.Text = text
+	b.TextSize = 13
+	b.TextColor3 = C.text
+	b.Font = MEDIUM
+	b.BackgroundColor3 = C.raised
+	b.BorderSizePixel = 0
+	b.Position = position
+	b.Size = size
+	b.Parent = parent
+	corner(b, 6)
+	b.MouseButton1Click:Connect(onClick)
+	return b
+end
+
+gui.Name = "UniversalESP"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 50
+local placed = pcall(function()
+	gui.Parent = highlightParent
+end)
+if not placed or not gui.Parent then
+	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function viewportSize(): Vector2
+	local camera = workspace.CurrentCamera
+	return if camera then camera.ViewportSize else Vector2.new(1280, 800)
+end
+
+-- Starts on the right so it does not cover the farm panel, which opens on the left.
+local main = frame(gui, UDim2.fromOffset(math.max(18, viewportSize().X - WIDTH - 18), 90), UDim2.fromOffset(WIDTH, 200), C.bg, 8)
+main.Active = true
+main.ClipsDescendants = true
+
+local header = frame(main, UDim2.new(), UDim2.new(1, 0, 0, HEADER))
+header.Active = true
+label(header, TITLE, 16, C.text, BOLD, UDim2.fromOffset(EDGE, 0), UDim2.new(1, -70, 1, 0))
+local headerLine = frame(main, UDim2.fromOffset(0, HEADER), UDim2.new(1, 0, 0, 1), C.line)
+
+local body = Instance.new("ScrollingFrame")
+body.Position = UDim2.fromOffset(0, HEADER + 15)
+body.Size = UDim2.new(1, 0, 1, -(HEADER + 29))
+body.BackgroundTransparency = 1
+body.BorderSizePixel = 0
+body.ScrollBarThickness = 3
+body.ScrollBarImageColor3 = C.track
+body.CanvasSize = UDim2.new()
+body.Parent = main
+
+local bodyList = Instance.new("UIListLayout")
+bodyList.Padding = UDim.new(0, 14)
+bodyList.SortOrder = Enum.SortOrder.LayoutOrder
+bodyList.HorizontalAlignment = Enum.HorizontalAlignment.Center
+bodyList.Parent = body
+
+local minimized = false
+local function resize()
+	local content = bodyList.AbsoluteContentSize.Y
+	body.CanvasSize = UDim2.fromOffset(0, content)
+	body.Visible = not minimized
+	headerLine.Visible = not minimized
+	local height = math.min(content + HEADER + 30, math.max(260, viewportSize().Y - 150))
+	main.Size = UDim2.fromOffset(WIDTH, if minimized then HEADER else height)
+end
+bodyList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(resize)
+
+do -- minimise button: a line, plus a second one across it when folded
+	local upright: Frame
+	local b = button(header, "", UDim2.new(1, -38, 0, 7), UDim2.fromOffset(28, 28), function()
+		minimized = not minimized
+		upright.Visible = minimized
+		resize()
+	end)
+	b.BackgroundColor3 = C.bg
+	frame(b, UDim2.fromOffset(9, 13), UDim2.fromOffset(10, 2), C.dim)
+	upright = frame(b, UDim2.fromOffset(13, 9), UDim2.fromOffset(2, 10), C.dim)
+	upright.Visible = false
+end
+
+local order = 0
+local function section(height: number): Frame
+	order += 1
+	local f = frame(body, UDim2.new(), UDim2.new(1, -EDGE * 2, 0, height))
+	f.LayoutOrder = order
+	return f
+end
+local function divider()
+	order += 1
+	frame(body, UDim2.new(), UDim2.new(1, 0, 0, 1), C.line).LayoutOrder = order
+end
+
+-- Live numbers
+local summary = section(50)
+local shownText = label(summary, "0", 32, C.text, BOLD, UDim2.fromOffset(0, -3), UDim2.new(0.55, 0, 0, 32))
+label(summary, "Active targets", 14, C.dim, FONT, UDim2.fromOffset(0, 32), UDim2.new(0.55, 0, 0, 16))
+local function stat(y: number, name: string): TextLabel
+	label(summary, name, 13, C.faint, FONT, UDim2.new(0.6, 0, 0, y), UDim2.fromOffset(50, 15))
+	return label(summary, "0", 13, C.dim, FONT, UDim2.new(1, -70, 0, y), UDim2.fromOffset(70, 15), true)
+end
+local playersText, npcsText, nearestText = stat(0, "Players"), stat(16, "NPCs"), stat(32, "Nearest")
+
+updateStats = function(shown: number, nearest: number)
+	local players, npcs = 0, 0
+	for _, entry in entries do
+		if entry.player then
+			players += 1
+		else
+			npcs += 1
+		end
+	end
+	shownText.Text = tostring(shown)
+	playersText.Text = tostring(players)
+	npcsText.Text = if Config.NPCs then tostring(npcs) else "Off"
+	nearestText.Text = if shown > 0 then string.format("%d studs", nearest) else "-"
+end
+
+-- Start / Stop
+local startButton = button(section(38), "Start", UDim2.new(), UDim2.fromScale(1, 1), function()
+	toggle("Enabled")
+end)
+startButton.TextSize = 16
+startButton.Font = BOLD
+table.insert(syncers, function()
+	startButton.Text = if Config.Enabled then "Stop" else "Start"
+	startButton.BackgroundColor3 = if Config.Enabled then C.raised else C.text
+	startButton.TextColor3 = if Config.Enabled then C.text else C.bg
+end)
+
+-- Start / Stop key, remembered between runs
+local KEY_FILE = "breakthelaw-esp-hotkey.txt"
+local RESERVED = {
+	W = true, A = true, S = true, D = true, E = true, Space = true, LeftShift = true, Tab = true,
+	Return = true, Backspace = true, Slash = true, Backquote = true, Unknown = true, RightControl = true,
+	End = true, Delete = true, Insert = true, F9 = true, F11 = true, F12 = true,
+	One = true, Two = true, Three = true, Four = true, Five = true,
+	Six = true, Seven = true, Eight = true, Nine = true, Zero = true,
+}
+local hotkey, waitingForKey = "Equals", false
+pcall(function()
+	local saved = string.match(readfile(KEY_FILE), "^%s*(%w+)%s*$")
+	if saved and not RESERVED[saved] and (Enum.KeyCode :: any)[saved] then
+		hotkey = saved
+	end
+end)
+
+local keyRow = section(26)
+local keyHint = label(keyRow, "Start / Stop key", 13, C.dim, FONT, UDim2.new(), UDim2.new(1, -120, 1, 0))
+local keyButton = button(keyRow, "", UDim2.new(1, -112, 0, 0), UDim2.fromOffset(112, 26), function()
+	waitingForKey = not waitingForKey
+	sync()
+end)
+table.insert(syncers, function()
+	keyHint.Text = "Start / Stop key"
+	keyButton.Text = if waitingForKey then "Press a key" elseif hotkey == "Equals" then "=" else hotkey
+	keyButton.TextColor3 = if waitingForKey then C.ready else C.text
+end)
+
+local function captureKey(name: string)
+	if name == "Escape" then
+		waitingForKey = false
+		sync()
+	elseif RESERVED[name] then
+		keyHint.Text = name .. " is in use"
+	else
+		waitingForKey = false
+		hotkey = name
+		pcall(function()
+			writefile(KEY_FILE, name)
+		end)
+		sync()
+	end
+end
+
+divider()
+
+-- Feature grid: bright is on, dim is off
+local FEATURES = {
+	{ "Box", "Box" }, { "Box fill", "BoxFilled" }, { "Names", "Name" },
+	{ "Distance", "Distance" }, { "Health", "Health" }, { "Skeleton", "Skeleton" },
+	{ "Chams", "Chams" }, { "Snaplines", "Snapline" }, { "Look line", "LookDirection" },
+	{ "Radar", "Radar" }, { "Hide team", "TeamCheck" }, { "NPCs", "NPCs" },
+}
+local grid = section(math.ceil(#FEATURES / 3) * 36 - 6)
+for index, feature in FEATURES do
+	local column, row = (index - 1) % 3, (index - 1) // 3
+	local name = feature[2]
+	local b = button(grid, feature[1], UDim2.new(column / 3, column * 2, 0, row * 36), UDim2.new(1 / 3, -4, 0, 30), function()
+		toggle(name)
+	end)
+	table.insert(syncers, function()
+		b.BackgroundColor3 = if settings[name] then C.active else C.raised
+		b.TextColor3 = if settings[name] then C.text else C.faint
+	end)
+end
+
+divider()
+
+-- Choices: click to step through the options
+local choiceBox = section(4 * 32 - 6)
+for index, choice in {
+	{ "Box style", "BoxStyle" }, { "Name shown", "NameSource" },
+	{ "Snaplines from", "SnapOrigin" }, { "Behind walls", "WallMode" },
+} do
+	local y, name = (index - 1) * 32, choice[2]
+	label(choiceBox, choice[1], 13, C.dim, FONT, UDim2.fromOffset(0, y), UDim2.new(1, -120, 0, 26))
+	local b = button(choiceBox, "", UDim2.new(1, -112, 0, y), UDim2.fromOffset(112, 26), function()
+		cycle(name)
+	end)
+	table.insert(syncers, function()
+		local value = settings[name]
+		b.Text = if name == "WallMode" then (if value == "Off" then "Ignore" elseif value == "Color" then "Recolor" else "Hide") else value
+	end)
+end
+
+-- Range slider: all the way right means no limit
+local RANGE_MIN, RANGE_MAX, RANGE_STEP = 50, 2000, 50
+local rangeRow = section(20)
+label(rangeRow, "Range", 14, C.text, FONT, UDim2.new(), UDim2.new(0, 60, 1, 0))
+local rangeText = label(rangeRow, "", 14, C.dim, FONT, UDim2.new(1, -70, 0, 0), UDim2.new(0, 70, 1, 0), true)
+local rangeHit = frame(rangeRow, UDim2.fromOffset(64, 0), UDim2.new(1, -140, 1, 0))
+rangeHit.Active = true
+local rangeTrack = frame(rangeHit, UDim2.new(0, 0, 0.5, -2), UDim2.new(1, 0, 0, 4), C.track, 2)
+local rangeFill = frame(rangeTrack, UDim2.new(), UDim2.fromScale(1, 1), C.fill, 2)
+table.insert(syncers, function()
+	local fraction = if Config.LimitDistance then (Config.MaxDistance - RANGE_MIN) / (RANGE_MAX - RANGE_MIN) else 1
+	rangeFill.Size = UDim2.fromScale(math.clamp(fraction, 0.02, 1), 1)
+	rangeText.Text = if Config.LimitDistance then tostring(Config.MaxDistance) else "No limit"
+end)
+local function setRange(mouseX: number)
+	local fraction = math.clamp((mouseX - rangeTrack.AbsolutePosition.X) / math.max(rangeTrack.AbsoluteSize.X, 1), 0, 1)
+	Config.LimitDistance = fraction < 0.99
+	if Config.LimitDistance then
+		local studs = RANGE_MIN + fraction * (RANGE_MAX - RANGE_MIN)
+		Config.MaxDistance = math.floor(studs / RANGE_STEP + 0.5) * RANGE_STEP
+	end
+	sync()
+end
+
+divider()
+
+local footer = section(30)
+button(footer, "Hide menu (Insert)", UDim2.new(), UDim2.new(0.5, -3, 1, 0), function()
+	gui.Enabled = false
+	notify("Press Insert to bring the menu back")
+end)
+button(footer, "Unload", UDim2.new(0.5, 3, 0, 0), UDim2.new(0.5, -3, 1, 0), unload).TextColor3 = C.red
+
+---------------------------------------------------------------- input
+
+local dragFrom: Vector3?, dragStart: UDim2? = nil, nil
+local sliding = false
+
+header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragFrom, dragStart = input.Position, main.Position
+	end
+end)
+rangeHit.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		sliding = true
+		setRange(input.Position.X)
+	end
+end)
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement then
+		return
+	end
+	if sliding then
+		setRange(input.Position.X)
+	elseif dragFrom and dragStart then
+		local delta = input.Position - dragFrom
+		main.Position = UDim2.fromOffset(dragStart.X.Offset + delta.X, dragStart.Y.Offset + delta.Y)
+	end
+end))
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragFrom, sliding = nil, false
+	end
+end))
+
+-- The panel already shows the change, so only pop a notification when it is out of sight.
 local function report(name: string)
+	if gui.Enabled and not minimized then
+		return
+	end
 	local value = settings[name]
 	notify(name .. ": " .. (if type(value) == "boolean" then (if value then "ON" else "OFF") else tostring(value)))
 end
 
 table.insert(connections, UserInputService.InputBegan:Connect(function(input)
-	if UserInputService:GetFocusedTextBox() then
+	if input.UserInputType ~= Enum.UserInputType.Keyboard or UserInputService:GetFocusedTextBox() then
 		return
 	end
 	local key = input.KeyCode
-	if key == Enum.KeyCode.End or key == Enum.KeyCode.Equals then
-		Config.Enabled = not Config.Enabled
-		report("Enabled")
+	if waitingForKey then
+		captureKey(key.Name)
 	elseif key == Enum.KeyCode.Delete then
 		unload()
 		notify("Unloaded")
-	elseif UserInputService:IsKeyDown(Enum.KeyCode.RightControl) then
-		local toggle, cycle = TOGGLES[key], CYCLES[key]
-		if toggle then
-			settings[toggle] = not settings[toggle]
-			report(toggle)
-		elseif cycle then
-			local index = table.find(cycle.values, settings[cycle.key]) or 0
-			settings[cycle.key] = cycle.values[index % #cycle.values + 1]
-			report(cycle.key)
-		elseif key == Enum.KeyCode.P then
-			setNPCs(not Config.NPCs)
-			report("NPCs")
+	elseif key == Enum.KeyCode.Insert then
+		gui.Enabled = not gui.Enabled
+	elseif UserInputService:IsKeyDown(Enum.KeyCode.RightControl) and (TOGGLES[key] or CYCLES[key]) then
+		if TOGGLES[key] then
+			toggle(TOGGLES[key])
+		else
+			cycle(CYCLES[key])
 		end
+		report(TOGGLES[key] or CYCLES[key])
+	elseif key == Enum.KeyCode.End or key.Name == hotkey then
+		toggle("Enabled")
+		report("Enabled")
 	end
 end))
+
+---------------------------------------------------------------- start
 
 table.insert(connections, Players.PlayerAdded:Connect(function(player)
 	addEntry(player, player)
@@ -672,6 +1061,7 @@ if Config.NPCs then
 	setNPCs(true)
 end
 
-env.UniversalESP = { Config = Config, Unload = unload }
+env.UniversalESP = { Config = Config, Unload = unload, Sync = sync }
+sync()
+resize()
 RunService:BindToRenderStep(BIND_NAME, Enum.RenderPriority.Last.Value, render)
-notify("Loaded. [=] or [End] on/off, [Delete] unload")
